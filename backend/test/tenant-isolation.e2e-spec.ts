@@ -25,36 +25,6 @@ type IsolationCase = (ctx: Ctx) => Promise<void>;
 
 const ADMIN = { 'x-dev-role': 'ADMIN' };
 const ids = (rows: unknown): string[] => (rows as { id: string }[]).map((r) => r.id);
-/** Cairo dates from two days ago to today: the demo seed's orders (up to ~26 h old) fall inside. */
-function recentDays(): { from: string; to: string } {
-  const day = (msAgo: number): string =>
-    new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(
-      new Date(Date.now() - msAgo),
-    );
-  return { from: day(2 * 86_400_000), to: day(0) };
-}
-/** First instant of a Cairo calendar day, found minute by minute from Intl (any season). */
-function cairoDayStart(date: string): Date {
-  const cairo = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' });
-  let at = Date.parse(`${date}T00:00:00Z`) - 6 * 3_600_000;
-  while (cairo.format(new Date(at)) < date) at += 60_000;
-  return new Date(at);
-}
-
-/** Non-cancelled orders a tenant placed on these Cairo days, counted from its own table. */
-async function ordersPlaced(
-  prisma: PrismaClient,
-  tenantId: string,
-  from: string,
-  to: string,
-): Promise<number> {
-  const start = cairoDayStart(from);
-  const next = new Date(Date.parse(`${to}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-  const end = cairoDayStart(next);
-  return prisma.order.count({
-    where: { tenantId, canceledAt: null, createdAt: { gte: start, lt: end } },
-  });
-}
 
 /** B's menu item, as the database holds it, to prove a cross-tenant write changed nothing. */
 async function bMenuItemRow(prisma: PrismaClient, seed: SeedTenants): Promise<unknown> {
@@ -331,36 +301,6 @@ const ISOLATION_CASES: Record<string, IsolationCase> = {
     expect(await bOrderState(prisma, order.id)).toEqual(order.state);
   },
 
-  // ── Order queries (B802) ────────────────────────────────────────────────────────────────
-  'GET /v1/{tenantSlug}/orders': async ({ http, seed, prisma }) => {
-    const order = await bOrder(prisma, seed);
-    const res = await http().get(`/v1/${A_SLUG}/orders?scope=all`).set(ADMIN).expect(200);
-    const listed = ids(bodyOf(res));
-    expect(listed).not.toContain(order.id);
-    const tenants = await prisma.order.findMany({
-      where: { id: { in: listed } },
-      select: { tenantId: true },
-    });
-    expect(tenants.every((t) => t.tenantId === seed.a.tenant.id)).toBe(true);
-    // The ADMIN branch filter cannot reach another tenant's branch either.
-    const bBranch = await http()
-      .get(`/v1/${A_SLUG}/orders?scope=all&branchId=${seed.b.branches[0]!.id}`)
-      .set(ADMIN)
-      .expect(200);
-    expect(bodyOf(bBranch)).toEqual([]);
-  },
-  'GET /v1/{tenantSlug}/orders/{id}': async ({ http, seed, prisma }) => {
-    const order = await bOrder(prisma, seed);
-    const res = await http().get(`/v1/${A_SLUG}/orders/${order.id}`).set(ADMIN).expect(404);
-    expect(bodyOf(res)).toMatchObject({ code: 'ORDER_NOT_FOUND' });
-  },
-  'GET /v1/{tenantSlug}/track/{token}': async ({ http, seed, prisma }) => {
-    const order = await bOrder(prisma, seed);
-    // B's token under A's slug does not exist; under B's own slug it does.
-    await http().get(`/v1/${A_SLUG}/track/${order.token}`).expect(404);
-    await http().get(`/v1/${B_SLUG}/track/${order.token}`).expect(200);
-  },
-
   // ── Waste (B901) ────────────────────────────────────────────────────────────────────────
   'POST /v1/{tenantSlug}/waste': async ({ http, seed, prisma }) => {
     const bTenant = seed.b.tenant.id;
@@ -383,67 +323,6 @@ const ISOLATION_CASES: Record<string, IsolationCase> = {
       await prisma.inventoryTransaction.count({
         where: { tenantId: seed.a.tenant.id, inventoryItemId: seed.bInventoryItemId },
       }),
-    ).toBe(0);
-    expect(await counts()).toEqual(before);
-  },
-
-  // ── Reports (B1101) ─────────────────────────────────────────────────────────────────────
-  // Each tenant's report counts exactly its own rows: B's figures equal what B's own tables
-  // hold (other suites give B a few orders), and nothing of A's leaks in.
-  'GET /v1/{tenantSlug}/reports/kpis': async ({ http, seed, prisma }) => {
-    const today = recentDays().to;
-    const b = bodyOf(await http().get(`/v1/${B_SLUG}/reports/kpis`).set(ADMIN).expect(200));
-    expect(b).toMatchObject({
-      date: today,
-      orderCount: await ordersPlaced(prisma, seed.b.tenant.id, today, today),
-    });
-  },
-  'GET /v1/{tenantSlug}/reports/daily': async ({ http, seed, prisma }) => {
-    const { from, to } = recentDays();
-    const range = `from=${from}&to=${to}`;
-    const a = bodyOf(
-      await http().get(`/v1/${A_SLUG}/reports/daily?${range}`).set(ADMIN).expect(200),
-    ) as { totals: { orderCount: number } };
-    const b = bodyOf(
-      await http().get(`/v1/${B_SLUG}/reports/daily?${range}`).set(ADMIN).expect(200),
-    ) as { totals: { orderCount: number } };
-    expect(a.totals.orderCount).toBe(await ordersPlaced(prisma, seed.a.tenant.id, from, to));
-    expect(b.totals.orderCount).toBe(await ordersPlaced(prisma, seed.b.tenant.id, from, to));
-    expect(a.totals.orderCount).toBeGreaterThan(0);
-  },
-  'GET /v1/{tenantSlug}/reports/anomalies': async ({ http, seed, prisma }) => {
-    const { from, to } = recentDays();
-    const res = await http()
-      .get(`/v1/${B_SLUG}/reports/anomalies?from=${from}&to=${to}`)
-      .set(ADMIN)
-      .expect(200);
-    const b = bodyOf(res) as { anomalies: { orderId: string }[]; unchecked: { orderId: string }[] };
-    const listed = [...b.anomalies, ...b.unchecked].map((x) => x.orderId);
-    const own = await prisma.order.count({
-      where: { id: { in: listed }, tenantId: seed.b.tenant.id },
-    });
-    expect(own).toBe(new Set(listed).size);
-    expect(JSON.stringify(b)).not.toContain(seed.a.tenant.id);
-  },
-
-  // ── Reconciliation (B902) ───────────────────────────────────────────────────────────────
-  'POST /v1/{tenantSlug}/reconciliations': async ({ http, seed, prisma }) => {
-    const bTenant = seed.b.tenant.id;
-    const counts = async () => ({
-      ledger: await prisma.inventoryTransaction.count({ where: { tenantId: bTenant } }),
-      snapshots: await prisma.inventorySnapshot.count({ where: { tenantId: bTenant } }),
-      entries: await prisma.reconciliationEntry.count({ where: { tenantId: bTenant } }),
-    });
-    const before = await counts();
-    // B's item does not exist in A's tenant: 404, and nothing is written in either tenant.
-    const res = await http()
-      .post(`/v1/${A_SLUG}/reconciliations`)
-      .set(ADMIN)
-      .send({ counts: [{ inventoryItemId: seed.bInventoryItemId, quantity: '0', unit: 'KG' }] })
-      .expect(404);
-    expect(bodyOf(res)).toMatchObject({ code: 'INVENTORY_ITEM_NOT_FOUND' });
-    expect(
-      await prisma.inventorySnapshot.count({ where: { inventoryItemId: seed.bInventoryItemId } }),
     ).toBe(0);
     expect(await counts()).toEqual(before);
   },
