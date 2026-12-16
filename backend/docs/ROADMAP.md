@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | Supabase (staging + production) | free projects pause after 7 days without activity | scheduled workflow every 3 days runs a real query against each database; the backup job also counts as activity |
 | Vercel Functions (the API, ADR 0028) | no long-running server: a cold start takes a moment after idle time; nothing is deleted | none needed for the API itself; the Supabase keep-alive above still runs |
-| GitHub scheduled workflows | disabled after 60 days without repository activity (documented for public repos; verify for your private repo) | a self-heal job makes a commit only when the last commit is older than 45 days; a second independent monitor (for example UptimeRobot) pings `/health/db`; monthly calendar check of the Actions tab |
+| GitHub scheduled workflows | disabled after 60 days without repository activity (documented for public repos; verify for your private repo) | a self-heal job makes a commit only when the last commit is older than 45 days; a second independent monitor (for example UptimeRobot) pings `/health/db`; monthly reminder issue to check the Actions tab (ADR 0030) |
 | Vercel | no idle deletion known | none needed; watch account emails |
 
 Failures must be loud: any timeout or non-200 makes the workflow exit non-zero so GitHub emails you, instead of silently passing.
@@ -308,6 +308,14 @@ Requirements:
 Quality guidelines: pin third-party actions to a commit SHA or write the few lines yourself; limit the workflow token's permissions.
 
 Acceptance: the workflow has run successfully on its own schedule at least twice; pointing it at a wrong URL makes it fail and sends an email.
+
+**TABLZ-B1205 — Demo-tenant reset and scheduled staging reseed** (split from B1202, ADR 0029)
+
+Requirements:
+
+- [ ] A reset command that deletes every row of the `is_demo` tenant only (children first, one transaction) and re-runs the seed for it, and a scheduled staging workflow that runs it (ADR 0017).
+
+Acceptance: after a reset, the demo tenant matches a fresh seed and another tenant's rows are unchanged.
 
 **TABLZ-B1204 — Backups and restore drill**
 
