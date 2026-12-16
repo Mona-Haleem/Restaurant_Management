@@ -252,7 +252,7 @@ const ISOLATION_CASES: Record<string, IsolationCase> = {
     expect(bodyOf(moved)).toMatchObject({ code: 'BRANCH_NOT_FOUND' });
   },
 
-  // ── Orders (B801) ───────────────────────────────────────────────────────────────────────
+  // ── Orders (B801, B802) ─────────────────────────────────────────────────────────────────
   'GET /v1/{tenantSlug}/workflow': async ({ http, seed, prisma }) => {
     const res = await http().get(`/v1/${A_SLUG}/workflow`).expect(200);
     const aStages = await prisma.orderWorkflowStage.findMany({
@@ -263,6 +263,41 @@ const ISOLATION_CASES: Record<string, IsolationCase> = {
     expect((bodyOf(res) as { stages: { key: string }[] }).stages.map((s) => s.key)).toEqual(
       aStages.map((s) => s.key),
     );
+  },
+  'GET /v1/{tenantSlug}/orders': async ({ http, seed, prisma }) => {
+    const order = await bOrder(prisma, seed);
+    const aRes = await http()
+      .get(`/v1/${A_SLUG}/orders`)
+      .query({ scope: 'all' })
+      .set(ADMIN)
+      .expect(200);
+    const aListed = ids(bodyOf(aRes));
+    expect(aListed).not.toContain(order.id);
+    expect(aListed.length).toBeGreaterThan(0);
+
+    const bRes = await http()
+      .get(`/v1/${B_SLUG}/orders`)
+      .query({ scope: 'all' })
+      .set(ADMIN)
+      .expect(200);
+    const bListed = ids(bodyOf(bRes));
+    expect(bListed).toContain(order.id);
+    expect(bListed).not.toContain(seed.a.orders[0]!.id);
+  },
+  'GET /v1/{tenantSlug}/orders/{id}': async ({ http, seed, prisma }) => {
+    const order = await bOrder(prisma, seed);
+    await http().get(`/v1/${A_SLUG}/orders/${order.id}`).set(ADMIN).expect(404);
+    await http().get(`/v1/${B_SLUG}/orders/${seed.a.orders[0]!.id}`).set(ADMIN).expect(404);
+  },
+  'GET /v1/{tenantSlug}/track/{token}': async ({ http, seed, prisma }) => {
+    const order = await bOrder(prisma, seed);
+    const aDenied = await http().get(`/v1/${A_SLUG}/track/${order.token}`).expect(404);
+    expect(bodyOf(aDenied)).toMatchObject({ code: 'ORDER_NOT_FOUND' });
+    const aToken = seed.a.trackingTokens[0]!.token;
+    const bDenied = await http().get(`/v1/${B_SLUG}/track/${aToken}`).expect(404);
+    expect(bodyOf(bDenied)).toMatchObject({ code: 'ORDER_NOT_FOUND' });
+    await http().get(`/v1/${A_SLUG}/track/${aToken}`).expect(200);
+    await http().get(`/v1/${B_SLUG}/track/${order.token}`).expect(200);
   },
   'POST /v1/{tenantSlug}/orders': async ({ http, seed, prisma }) => {
     const bOrders = () => prisma.order.count({ where: { tenantId: seed.b.tenant.id } });
@@ -358,6 +393,109 @@ const ISOLATION_CASES: Record<string, IsolationCase> = {
     expect(
       await prisma.branchStock.count({ where: { inventoryItemId: seed.bInventoryItemId } }),
     ).toBe(0);
+  },
+
+  // ── Reconciliation (B902) ───────────────────────────────────────────────────────────────
+  'POST /v1/{tenantSlug}/reconciliations': async ({ http, seed, prisma }) => {
+    const bTenant = seed.b.tenant.id;
+    const counts = async () => ({
+      ledger: await prisma.inventoryTransaction.count({ where: { tenantId: bTenant } }),
+      snapshots: await prisma.inventorySnapshot.count({ where: { tenantId: bTenant } }),
+      reconciliations: await prisma.reconciliationEntry.count({ where: { tenantId: bTenant } }),
+      stock: await prisma.branchStock.count({
+        where: { tenantId: bTenant, inventoryItemId: seed.bInventoryItemId },
+      }),
+    });
+    const before = await counts();
+    const res = await http()
+      .post(`/v1/${A_SLUG}/reconciliations`)
+      .set(ADMIN)
+      .send({
+        counts: [{ inventoryItemId: seed.bInventoryItemId, quantity: '5', unit: 'KG' }],
+      })
+      .expect(404);
+    expect(bodyOf(res)).toMatchObject({ code: 'INVENTORY_ITEM_NOT_FOUND' });
+    expect(
+      await prisma.reconciliationEntry.count({
+        where: { tenantId: seed.a.tenant.id, inventoryItemId: seed.bInventoryItemId },
+      }),
+    ).toBe(0);
+    expect(await counts()).toEqual(before);
+  },
+
+  // ── Reports (B1101) ─────────────────────────────────────────────────────────────────────
+  'GET /v1/{tenantSlug}/reports/kpis': async ({ http, seed, prisma }) => {
+    const bKpis = bodyOf(
+      await http().get(`/v1/${B_SLUG}/reports/kpis`).set(ADMIN).expect(200),
+    ) as Record<string, unknown>;
+    const bOrdersToday = await prisma.order.count({
+      where: {
+        tenantId: seed.b.tenant.id,
+        canceledAt: null,
+        createdAt: { gte: new Date(Date.now() - 24 * 3_600_000) },
+      },
+    });
+    expect(bKpis).toMatchObject({
+      branchId: seed.b.branches[0]!.id,
+      revenue: '0.00',
+      wasteCost: '0.00',
+      uncostedWasteRows: 0,
+      lowStockCount: 0,
+    });
+    expect(bKpis['orderCount']).toBeLessThanOrEqual(bOrdersToday);
+
+    const aKpis = bodyOf(
+      await http().get(`/v1/${A_SLUG}/reports/kpis`).set(ADMIN).expect(200),
+    ) as Record<string, unknown>;
+    expect(aKpis['branchId']).toBe(seed.a.branches[0]!.id);
+    expect(aKpis['lowStockCount']).toBeGreaterThanOrEqual(1);
+  },
+  'GET /v1/{tenantSlug}/reports/daily': async ({ http, seed }) => {
+    const from = new Date(Date.now() - 3 * 86_400_000).toISOString().slice(0, 10);
+    const to = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const bDaily = bodyOf(
+      await http().get(`/v1/${B_SLUG}/reports/daily`).query({ from, to }).set(ADMIN).expect(200),
+    ) as { branchId: string; totals: Record<string, unknown> };
+    expect(bDaily.branchId).toBe(seed.b.branches[0]!.id);
+    expect(bDaily.totals).toMatchObject({
+      revenue: '0.00',
+      wasteCost: '0.00',
+      uncostedWasteRows: 0,
+    });
+
+    const aDaily = bodyOf(
+      await http().get(`/v1/${A_SLUG}/reports/daily`).query({ from, to }).set(ADMIN).expect(200),
+    ) as { branchId: string; totals: { revenue: string; orderCount: number; wasteCost: string } };
+    expect(aDaily.branchId).toBe(seed.a.branches[0]!.id);
+    expect(Number(aDaily.totals.revenue)).toBeGreaterThan(0);
+    expect(aDaily.totals.orderCount).toBeGreaterThan(0);
+    expect(Number(aDaily.totals.wasteCost)).toBeGreaterThan(0);
+  },
+  'GET /v1/{tenantSlug}/reports/anomalies': async ({ http, seed }) => {
+    const from = new Date(Date.now() - 3 * 86_400_000).toISOString().slice(0, 10);
+    const to = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const bAnomalies = bodyOf(
+      await http()
+        .get(`/v1/${B_SLUG}/reports/anomalies`)
+        .query({ from, to })
+        .set(ADMIN)
+        .expect(200),
+    );
+    expect(bAnomalies).toMatchObject({
+      branchId: seed.b.branches[0]!.id,
+      checkedOrders: 0,
+      anomalies: [],
+      unchecked: [],
+    });
+
+    const aAnomalies = bodyOf(
+      await http()
+        .get(`/v1/${A_SLUG}/reports/anomalies`)
+        .query({ from, to })
+        .set(ADMIN)
+        .expect(200),
+    ) as { checkedOrders: number };
+    expect(aAnomalies.checkedOrders).toBeGreaterThan(0);
   },
 };
 
