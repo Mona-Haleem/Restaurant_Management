@@ -39,7 +39,14 @@ export async function ensureSeedTenants(prisma: PrismaClient): Promise<SeedTenan
   });
   await prisma.inventoryItem.createMany({
     data: [
-      { id: bInventoryItemId, tenantId, name: 'Sea Bass (tenant B)', type: 'RAW', unit: 'KG' },
+      {
+        id: bInventoryItemId,
+        tenantId,
+        name: 'Sea Bass (tenant B)',
+        type: 'RAW',
+        unit: 'KG',
+        isActive: false,
+      },
     ],
     skipDuplicates: true,
   });
