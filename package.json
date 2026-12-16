@@ -9,6 +9,11 @@
     "lint": "npm run frontend:lint",
     "test": "npm run frontend:test:ci",
     "build": "npm run frontend:build",
+    "backend:dev": "npm --prefix backend run dev",
+    "backend:db:up": "npm --prefix backend run db:up",
+    "backend:db:down": "npm --prefix backend run db:down",
+    "backend:db:status": "npm --prefix backend run db:status",
+    "backend:db:seed": "npm --prefix backend run db:seed",
     "prepare": "husky"
   },
   "devDependencies": {

@@ -5,7 +5,7 @@
 /tmp
 /out-tsc
 /bazel-out
-
+/docs
 # Node
 node_modules
 /node_modules
@@ -53,4 +53,12 @@ frontend/src/app/temp/
 !.env.example
 
 # Claude Code personal settings
+backend/.claude/worktrees/eager-mcnulty-45fadb
 **/.claude/settings.local.json
+frontend/src/app/core/api/catalog
+frontend/src/app/core/api/inventory
+frontend/src/app/core/api/orders
+frontend/src/app/core/api/reconciliation
+frontend/src/app/core/api/reports
+frontend/src/app/core/api/staff
+frontend/src/app/core/api/waste
